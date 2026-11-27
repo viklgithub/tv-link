@@ -1,7 +1,7 @@
 name: tv_link
 description: Cross-platform Flutter Android TV Wi-Fi Remote Control (iOS & Android).
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -9,7 +9,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  nsd: ^4.0.0
+  multicast_dns: ^0.3.2+7
+  basic_utils: ^5.8.2
+  crypto: ^3.0.6
+  shared_preferences: ^2.3.3
   cupertino_icons: ^1.0.8
 
 dev_dependencies:

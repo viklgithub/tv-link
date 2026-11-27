@@ -44,13 +44,22 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
   DiscoveredTv? _activeTv;
   bool _isScanning = false;
   bool _useTouchpad = false;
-  String _statusText = 'Not connected — tap Select TV';
+  String _statusText = 'Tap Select TV to scan Wi-Fi';
 
   @override
   void initState() {
     super.initState();
     _scanSub = _discovery.devicesStream.listen((devices) {
-      setState(() => _tvs = devices);
+      if (mounted) {
+        setState(() {
+          _tvs = devices;
+          if (!_client.isConnected) {
+            _statusText = devices.isEmpty
+                ? 'No TVs found yet — tap Select TV'
+                : 'Found ${devices.length} TV(s) on Wi-Fi';
+          }
+        });
+      }
     });
     _startScan();
   }
@@ -64,12 +73,15 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
   }
 
   Future<void> _startScan() async {
-    setState(() => _isScanning = true);
+    setState(() {
+      _isScanning = true;
+      if (!_client.isConnected) _statusText = 'Scanning Wi-Fi for Android TVs...';
+    });
     try {
       await _discovery.startScan();
     } catch (e) {
       if (mounted) {
-        setState(() => _statusText = 'Wi-Fi scan error: $e');
+        setState(() => _statusText = 'Scan finished — enter IP if needed');
       }
     } finally {
       if (mounted) setState(() => _isScanning = false);
@@ -77,17 +89,32 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
   }
 
   Future<void> _connectToTv(DiscoveredTv tv) async {
-    setState(() => _statusText = 'Connecting to ${tv.name}...');
+    setState(() => _statusText = 'Connecting to ${tv.host}...');
     try {
       await _client.connect(tv.host, port: tv.port);
-      setState(() {
-        _activeTv = tv;
-        _statusText = 'Connected • ${tv.host}';
-      });
+      if (mounted) {
+        setState(() {
+          _activeTv = tv;
+          _statusText = 'Connected • ${tv.host}';
+        });
+      }
     } catch (_) {
-      // If pairing is needed first, initiate pairing flow
-      await _client.startPairing(tv.host);
-      if (mounted) _showPairingDialog(tv);
+      // Not paired yet — start v2 pairing on port 6467
+      setState(() => _statusText = 'Starting pairing with ${tv.host}...');
+      try {
+        await _client.startPairing(tv.host);
+        if (mounted) {
+          setState(() => _statusText = 'Check TV screen for 6-digit PIN');
+          _showPairingDialog(tv);
+        }
+      } catch (e) {
+        if (mounted) {
+          setState(() => _statusText = 'Could not reach ${tv.host} (check Wi-Fi)');
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Connection failed: $e')),
+          );
+        }
+      }
     }
   }
 
@@ -104,40 +131,66 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
 
   void _showPairingDialog(DiscoveredTv tv) {
     final pinController = TextEditingController();
+    bool submitting = false;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF141822),
-        title: Text('Pair with ${tv.name}'),
-        content: TextField(
-          controller: pinController,
-          maxLength: 6,
-          textCapitalization: TextCapitalization.characters,
-          decoration: const InputDecoration(
-            hintText: 'Enter 6-char PIN on TV screen',
-            border: OutlineInputBorder(),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF141822),
+          title: Text('Pair with ${tv.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Enter the 6-character code shown on your TV screen:',
+                style: TextStyle(fontSize: 13, color: Colors.white70),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: pinController,
+                maxLength: 6,
+                textCapitalization: TextCapitalization.characters,
+                decoration: const InputDecoration(
+                  hintText: 'e.g. A1B2C3',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
           ),
+          actions: [
+            TextButton(
+              onPressed: submitting ? null : () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: submitting
+                  ? null
+                  : () async {
+                      setDialogState(() => submitting = true);
+                      final ok = await _client.submitPairingPin(pinController.text);
+                      if (ok) {
+                        await _client.connect(tv.host, port: tv.port);
+                        if (mounted) {
+                          setState(() {
+                            _activeTv = tv;
+                            _statusText = 'Paired & Connected • ${tv.host}';
+                          });
+                          Navigator.pop(ctx);
+                        }
+                      } else {
+                        setDialogState(() => submitting = false);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Invalid PIN or pairing timed out. Try again.')),
+                          );
+                        }
+                      }
+                    },
+              child: Text(submitting ? 'Pairing...' : 'Pair'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              await _client.submitPairingPin(pinController.text);
-              await _client.connect(tv.host, port: tv.port);
-              if (mounted) {
-                setState(() {
-                  _activeTv = tv;
-                  _statusText = 'Paired & Connected • ${tv.host}';
-                });
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text('Pair'),
-          ),
-        ],
       ),
     );
   }
@@ -171,7 +224,9 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 ),
                 IconButton(
                   onPressed: _isScanning ? null : _startScan,
-                  icon: const Icon(Icons.refresh),
+                  icon: _isScanning
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh),
                 ),
               ],
             ),
@@ -180,7 +235,7 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
                 child: Text(
-                  'Scanning _androidtvremote2._tcp on your Wi-Fi... You can also enter your TV IP below.',
+                  'Scanning Wi-Fi & local subnet (port 6466)... You can also enter your TV IP below.',
                   style: TextStyle(color: Colors.white60, fontSize: 13),
                 ),
               )
@@ -206,7 +261,7 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                     controller: ipController,
                     keyboardType: TextInputType.number,
                     decoration: const InputDecoration(
-                      hintText: 'Manual TV IP (e.g. 192.168.1.42)',
+                      hintText: 'Manual TV IP (e.g. 192.168.1.5)',
                       isDense: true,
                       border: OutlineInputBorder(),
                     ),
@@ -280,7 +335,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
           child: Column(
             children: [
-              // Top Row: Power, Input, Settings
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -290,8 +344,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 ],
               ),
               const SizedBox(height: 20),
-
-              // D-Pad / Touchpad Mode Switch
               SegmentedButton<bool>(
                 segments: const [
                   ButtonSegment(value: false, label: Text('D-Pad')),
@@ -301,7 +353,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 onSelectionChanged: (s) => setState(() => _useTouchpad = s.first),
               ),
               const SizedBox(height: 20),
-
               if (!_useTouchpad)
                 Container(
                   width: 230,
@@ -384,8 +435,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                   ),
                 ),
               const SizedBox(height: 24),
-
-              // Back, Home, Voice
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -395,8 +444,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 ],
               ),
               const SizedBox(height: 20),
-
-              // Volume & Playback Row
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: [
@@ -407,8 +454,6 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 ],
               ),
               const SizedBox(height: 24),
-
-              // Quick Launch Apps
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
