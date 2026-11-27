@@ -42,6 +42,7 @@ class TvRemoteClient {
   String? _clientKeyPem;
   X509Certificate? _serverCert;
   String? _connectedHost;
+  int _connectedPort = 6466;
 
   final List<int> _pairingBuffer = [];
   Completer<void>? _pairingAckCompleter;
@@ -49,8 +50,18 @@ class TvRemoteClient {
   Completer<void>? _pairingConfigCompleter;
   Completer<bool>? _pairingSecretCompleter;
 
+  // Keepalive ping timer – TV drops idle connections after ~20s
+  Timer? _pingTimer;
+
+  // Called whenever the connection is lost (UI can update accordingly)
+  VoidCallback? onDisconnected;
+
   bool get isConnected => _remoteSocket != null;
   String? get connectedHost => _connectedHost;
+
+  // ---------------------------------------------------------------------------
+  // Certificate helpers
+  // ---------------------------------------------------------------------------
 
   Future<SecurityContext> _getSecurityContext() async {
     await _ensureClientCert();
@@ -72,11 +83,7 @@ class TvRemoteClient {
       final pubKey = pair.publicKey as RSAPublicKey;
       final dn = {'CN': 'TVLinkRemote', 'O': 'TVLink'};
       final csr = X509Utils.generateRsaCsrPem(dn, privKey, pubKey);
-      cert = X509Utils.generateSelfSignedCertificate(
-        privKey,
-        csr,
-        3650,
-      );
+      cert = X509Utils.generateSelfSignedCertificate(privKey, csr, 3650);
       key = CryptoUtils.encodeRSAPrivateKeyToPemPkcs1(privKey);
       await prefs.setString(_prefCertKey, cert);
       await prefs.setString(_prefPrivKey, key);
@@ -85,6 +92,10 @@ class TvRemoteClient {
     _clientCertPem = cert;
     _clientKeyPem = key;
   }
+
+  // ---------------------------------------------------------------------------
+  // Connect / disconnect
+  // ---------------------------------------------------------------------------
 
   /// Connects to Android TV Remote Protocol v2 control port (6466) using mTLS.
   Future<void> connect(String host, {int port = 6466}) async {
@@ -98,31 +109,79 @@ class TvRemoteClient {
       timeout: const Duration(seconds: 5),
     );
     _connectedHost = host;
+    _connectedPort = port;
+
     _remoteSub = _remoteSocket!.listen(
       _handleRemotePacket,
-      onError: (_) => _closeRemote(),
-      onDone: () => _closeRemote(),
+      onError: (_) => _onRemoteSocketDone(),
+      onDone: _onRemoteSocketDone,
     );
 
-    // Send RemoteConfigure (client device info)
+    // ── RemoteConfigure (field 1) ──────────────────────────────────────────
+    // RemoteDeviceInfo fields: model(1), vendor(2), unknown1(3)=1, unknown2(4)="1.0.0"
     final model = utf8.encode('TVLink');
     final vendor = utf8.encode('Flutter');
+    final pkgName = utf8.encode('com.tvlink.remote');
+    final appVer = utf8.encode('1.0.1');
     final deviceInfo = <int>[
       0x0A, ..._encodeVarint(model.length), ...model,
       0x12, ..._encodeVarint(vendor.length), ...vendor,
-      0x18, 0x01,
-      0x22, 0x05, 0x31, 0x2E, 0x30, 0x2E, 0x30,
+      0x18, 0x01, // unknown1 = 1
+      0x22, ..._encodeVarint(appVer.length), ...appVer,
+      0x2A, ..._encodeVarint(pkgName.length), ...pkgName,
+      0x32, ..._encodeVarint(appVer.length), ...appVer,
     ];
     final configMsg = <int>[
-      0x08, 0xEE, 0x04, // code1 = 622 (supports keys + app links)
+      0x08, 0xEE, 0x04, // code1 = 622
       0x12, ..._encodeVarint(deviceInfo.length), ...deviceInfo,
     ];
-    final outer = <int>[0x0A, ..._encodeVarint(configMsg.length), ...configMsg];
-    _remoteSocket!.add(_wrapVarintFrame(outer));
-    await _remoteSocket!.flush();
+    // RemoteMessage field 1 (remote_configure) = tag 0x0A
+    _sendRemote([0x0A, ..._encodeVarint(configMsg.length), ...configMsg]);
+
+    // ── RemoteSetActive (field 2) active=1 ────────────────────────────────
+    // tag = (2 << 3) | 2 = 0x12
+    final setActive = <int>[0x08, 0x01]; // active = 1
+    _sendRemote([0x12, ..._encodeVarint(setActive.length), ...setActive]);
+
+    // Start keepalive pings every 10s (TV drops idle connections after ~20s)
+    _startPingTimer();
   }
 
-  /// Initiates Android TV Remote v2 pairing on port 6467 so the TV shows the 6-char PIN.
+  void _onRemoteSocketDone() {
+    _cancelPingTimer();
+    _remoteSocket = null;
+    _remoteSub?.cancel();
+    _remoteSub = null;
+    _connectedHost = null;
+    onDisconnected?.call();
+  }
+
+  void _startPingTimer() {
+    _cancelPingTimer();
+    _pingTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_remoteSocket != null) {
+        // RemotePingResponse (field 9) val1=1 → we echo a ping to keep alive
+        // tag = (9 << 3) | 2 = 0x4A
+        final pingBody = <int>[0x08, 0x01];
+        try {
+          _sendRemote([0x4A, ..._encodeVarint(pingBody.length), ...pingBody]);
+        } catch (_) {
+          _onRemoteSocketDone();
+        }
+      }
+    });
+  }
+
+  void _cancelPingTimer() {
+    _pingTimer?.cancel();
+    _pingTimer = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pairing
+  // ---------------------------------------------------------------------------
+
+  /// Initiates Android TV Remote v2 pairing on port 6467.
   Future<void> startPairing(String host, {int pairingPort = 6467}) async {
     await _closePairing();
     final ctx = await _getSecurityContext();
@@ -144,7 +203,7 @@ class TvRemoteClient {
       onDone: () => _closePairing(),
     );
 
-    // Step 1: PairingRequest (field 10 = 0x52)
+    // Step 1: PairingRequest
     _pairingAckCompleter = Completer<void>();
     final serviceName = utf8.encode('androidtvremote2');
     final clientName = utf8.encode('TV Link Remote');
@@ -153,18 +212,18 @@ class TvRemoteClient {
       0x12, ..._encodeVarint(clientName.length), ...clientName,
     ];
     _sendPairingOuter([
-      0x08, 0x02, // protocol_version = 2
-      0x10, 0xC8, 0x01, // status = STATUS_OK (200)
+      0x08, 0x02,
+      0x10, 0xC8, 0x01,
       0x52, ..._encodeVarint(reqBody.length), ...reqBody,
     ]);
     await _pairingAckCompleter!.future.timeout(const Duration(seconds: 5));
 
-    // Step 2: PairingOption (field 20 = 0xA2 0x01)
+    // Step 2: PairingOption
     _pairingOptionCompleter = Completer<void>();
-    final enc = <int>[0x08, 0x03, 0x10, 0x06]; // HEXADECIMAL, length 6
+    final enc = <int>[0x08, 0x03, 0x10, 0x06];
     final optBody = <int>[
       0x0A, ..._encodeVarint(enc.length), ...enc,
-      0x18, 0x01, // preferred_role = INPUT
+      0x18, 0x01,
     ];
     _sendPairingOuter([
       0x08, 0x02,
@@ -173,11 +232,11 @@ class TvRemoteClient {
     ]);
     await _pairingOptionCompleter!.future.timeout(const Duration(seconds: 5));
 
-    // Step 3: PairingConfiguration (field 30 = 0xF2 0x01) -> TV displays PIN now!
+    // Step 3: PairingConfiguration → TV shows PIN
     _pairingConfigCompleter = Completer<void>();
     final cfgBody = <int>[
       0x0A, ..._encodeVarint(enc.length), ...enc,
-      0x10, 0x01, // client_role = INPUT
+      0x10, 0x01,
     ];
     _sendPairingOuter([
       0x08, 0x02,
@@ -187,7 +246,7 @@ class TvRemoteClient {
     await _pairingConfigCompleter!.future.timeout(const Duration(seconds: 5));
   }
 
-  /// Submits the 6-character hex PIN shown on the TV using SHA-256 cert-modulus challenge.
+  /// Submits the 6-character hex PIN shown on the TV.
   Future<bool> submitPairingPin(String hexPin) async {
     if (_pairingSocket == null || _serverCert == null) return false;
     final clean = hexPin.trim().toUpperCase();
@@ -214,7 +273,6 @@ class TvRemoteClient {
     final secretBody = <int>[
       0x0A, ..._encodeVarint(digest.bytes.length), ...digest.bytes,
     ];
-    // PairingSecret (field 40 = 0xC2 0x02)
     _sendPairingOuter([
       0x08, 0x02,
       0x10, 0xC8, 0x01,
@@ -227,30 +285,71 @@ class TvRemoteClient {
     return ok;
   }
 
+  // ---------------------------------------------------------------------------
+  // Key injection & app launch
+  // ---------------------------------------------------------------------------
+
   Future<void> sendKey(int keyCode, {int direction = 3}) async {
     if (_remoteSocket == null) return;
+    // RemoteKeyInject (field 10) tag = (10 << 3) | 2 = 0x52
     final inner = <int>[
       0x08, ..._encodeVarint(keyCode),
       0x10, ..._encodeVarint(direction),
     ];
-    final outer = <int>[0x52, ..._encodeVarint(inner.length), ...inner];
-    _remoteSocket!.add(_wrapVarintFrame(outer));
-    await _remoteSocket!.flush();
+    _sendRemote([0x52, ..._encodeVarint(inner.length), ...inner]);
   }
 
+  /// Launches a TV app via its deep-link URI.
+  /// Uses RemoteAppLinkLaunchRequest which is field 90 of RemoteMessage.
+  /// tag = (90 << 3) | 2 = 722 = varint [0xD2, 0x05]
   Future<void> launchAppUri(String uri) async {
     if (_remoteSocket == null) return;
     final uriBytes = utf8.encode(uri);
+    // RemoteAppLinkLaunchRequest: app_link (field 1) = tag 0x0A
     final inner = <int>[0x0A, ..._encodeVarint(uriBytes.length), ...uriBytes];
-    final outer = <int>[0xAA, 0x03, ..._encodeVarint(inner.length), ...inner];
-    _remoteSocket!.add(_wrapVarintFrame(outer));
-    await _remoteSocket!.flush();
+    // field 90, wire type 2 → varint tag 722 = 0xD2 0x05
+    _sendRemote([0xD2, 0x05, ..._encodeVarint(inner.length), ...inner]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reconnect (call after screen-unlock / app resume)
+  // ---------------------------------------------------------------------------
+
+  /// Reconnects to the last known host. Call this from AppLifecycleListener
+  /// when the app comes back to the foreground.
+  Future<bool> reconnectIfNeeded() async {
+    if (isConnected || _connectedHost == null) return isConnected;
+    final host = _connectedHost!;
+    final port = _connectedPort;
+    try {
+      await connect(host, port: port);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal send helpers
+  // ---------------------------------------------------------------------------
+
+  void _sendRemote(List<int> body) {
+    try {
+      _remoteSocket?.add(_wrapVarintFrame(body));
+      _remoteSocket?.flush();
+    } catch (_) {
+      _onRemoteSocketDone();
+    }
   }
 
   void _sendPairingOuter(List<int> body) {
     _pairingSocket?.add(_wrapVarintFrame(body));
     _pairingSocket?.flush();
   }
+
+  // ---------------------------------------------------------------------------
+  // Packet handlers
+  // ---------------------------------------------------------------------------
 
   void _handlePairingBytes(Uint8List chunk) {
     _pairingBuffer.addAll(chunk);
@@ -267,34 +366,50 @@ class TvRemoteClient {
   }
 
   void _dispatchPairingMessage(List<int> msg) {
-    // Check for PairingRequestAck (field 11 -> tag 0x5A)
-    if (msg.contains(0x5A) && _pairingAckCompleter != null && !_pairingAckCompleter!.isCompleted) {
+    if (msg.contains(0x5A) &&
+        _pairingAckCompleter != null &&
+        !_pairingAckCompleter!.isCompleted) {
       _pairingAckCompleter!.complete();
       return;
     }
-    // Check for PairingOption (field 20 -> tag 0xA2 0x01)
-    if (msg.length >= 2 && _containsSubseq(msg, [0xA2, 0x01]) && _pairingOptionCompleter != null && !_pairingOptionCompleter!.isCompleted) {
+    if (msg.length >= 2 &&
+        _containsSubseq(msg, [0xA2, 0x01]) &&
+        _pairingOptionCompleter != null &&
+        !_pairingOptionCompleter!.isCompleted) {
       _pairingOptionCompleter!.complete();
       return;
     }
-    // Check for PairingConfigurationAck (field 31 -> tag 0xFA 0x01)
-    if (_containsSubseq(msg, [0xFA, 0x01]) && _pairingConfigCompleter != null && !_pairingConfigCompleter!.isCompleted) {
+    if (_containsSubseq(msg, [0xFA, 0x01]) &&
+        _pairingConfigCompleter != null &&
+        !_pairingConfigCompleter!.isCompleted) {
       _pairingConfigCompleter!.complete();
       return;
     }
-    // Check for PairingSecretAck (field 41 -> tag 0xCA 0x02)
-    if (_containsSubseq(msg, [0xCA, 0x02]) && _pairingSecretCompleter != null && !_pairingSecretCompleter!.isCompleted) {
+    if (_containsSubseq(msg, [0xCA, 0x02]) &&
+        _pairingSecretCompleter != null &&
+        !_pairingSecretCompleter!.isCompleted) {
       _pairingSecretCompleter!.complete(true);
       return;
     }
   }
 
   void _handleRemotePacket(Uint8List data) {
-    // Respond to RemotePingRequest (field 8 = 0x42) with RemotePingResponse (field 9 = 0x4A)
-    if (data.length >= 3 && data[1] == 0x42) {
-      _remoteSocket?.add(_wrapVarintFrame([0x4A, 0x02, 0x08, 0x01]));
+    // TV → Client: RemotePingRequest (field 8) tag=0x42
+    // We respond with RemotePingResponse (field 9) tag=0x4A
+    if (data.length >= 2 && data[0] == 0x42) {
+      // Echo val1 from the request back in the response
+      final pingBody = <int>[0x08, 0x01];
+      _sendRemote([0x4A, ..._encodeVarint(pingBody.length), ...pingBody]);
+    } else if (data.length >= 3 && data[1] == 0x42) {
+      // framed packet
+      final pingBody = <int>[0x08, 0x01];
+      _sendRemote([0x4A, ..._encodeVarint(pingBody.length), ...pingBody]);
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // RSA key extraction
+  // ---------------------------------------------------------------------------
 
   RSAPublicKey _extractRsaFromPem(String pem) {
     final data = X509Utils.x509CertificateFromPem(pem);
@@ -326,6 +441,10 @@ class TvRemoteClient {
         '${X509Utils.BEGIN_CERT}\n${lines.join('\n')}\n${X509Utils.END_CERT}';
     return _extractRsaFromPem(pem);
   }
+
+  // ---------------------------------------------------------------------------
+  // Utility
+  // ---------------------------------------------------------------------------
 
   List<int> _bigIntToBytes(BigInt number) {
     var hex = number.toRadixString(16);
@@ -383,6 +502,10 @@ class TvRemoteClient {
     return Uint8List.fromList([...len, ...body]);
   }
 
+  // ---------------------------------------------------------------------------
+  // Cleanup
+  // ---------------------------------------------------------------------------
+
   Future<void> _closePairing() async {
     await _pairingSub?.cancel();
     _pairingSub = null;
@@ -392,15 +515,20 @@ class TvRemoteClient {
   }
 
   Future<void> _closeRemote() async {
+    _cancelPingTimer();
     await _remoteSub?.cancel();
     _remoteSub = null;
     await _remoteSocket?.close();
     _remoteSocket = null;
-    _connectedHost = null;
+    // keep _connectedHost so reconnectIfNeeded can use it
   }
 
   Future<void> disconnect() async {
     await _closePairing();
+    _connectedHost = null;
     await _closeRemote();
   }
 }
+
+// Typedef so we don't need flutter/foundation.dart in this service file
+typedef VoidCallback = void Function();

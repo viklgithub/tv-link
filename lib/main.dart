@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'services/tv_discovery_service.dart';
 import 'services/tv_remote_client.dart';
 
+// ignore_for_file: deprecated_member_use
+
 void main() {
   runApp(const TvLinkApp());
 }
@@ -35,7 +37,8 @@ class RemoteHomePage extends StatefulWidget {
   State<RemoteHomePage> createState() => _RemoteHomePageState();
 }
 
-class _RemoteHomePageState extends State<RemoteHomePage> {
+class _RemoteHomePageState extends State<RemoteHomePage>
+    with WidgetsBindingObserver {
   final TvDiscoveryService _discovery = TvDiscoveryService();
   final TvRemoteClient _client = TvRemoteClient();
   StreamSubscription<List<DiscoveredTv>>? _scanSub;
@@ -49,6 +52,18 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+
+    // Wire up the disconnect callback so the UI reflects the real state
+    _client.onDisconnected = () {
+      if (mounted) {
+        setState(() {
+          _activeTv = null;
+          _statusText = 'TV disconnected — tap Select TV to reconnect';
+        });
+      }
+    };
+
     _scanSub = _discovery.devicesStream.listen((devices) {
       if (mounted) {
         setState(() {
@@ -64,8 +79,32 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
     _startScan();
   }
 
+  /// Called by the OS when the app comes back to the foreground (screen unlock,
+  /// switching back from another app, etc.)
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _activeTv != null) {
+      _reconnect();
+    }
+  }
+
+  Future<void> _reconnect() async {
+    if (_client.isConnected) return;
+    if (mounted) setState(() => _statusText = 'Reconnecting...');
+    final ok = await _client.reconnectIfNeeded();
+    if (mounted) {
+      setState(() {
+        _statusText = ok
+            ? 'Connected • ${_client.connectedHost}'
+            : 'Reconnect failed — tap Select TV';
+        if (!ok) _activeTv = null;
+      });
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scanSub?.cancel();
     _discovery.dispose();
     _client.disconnect();
@@ -121,10 +160,18 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
   Future<void> _sendKey(int keyCode) async {
     HapticFeedback.lightImpact();
     if (!_client.isConnected) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Connect to a TV on your Wi-Fi first')),
-      );
-      return;
+      // Try a quick reconnect before giving up
+      if (_activeTv != null) {
+        await _reconnect();
+        if (!_client.isConnected) return;
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Connect to a TV on your Wi-Fi first')),
+          );
+        }
+        return;
+      }
     }
     await _client.sendKey(keyCode);
   }
@@ -460,20 +507,14 @@ class _RemoteHomePageState extends State<RemoteHomePage> {
                 alignment: WrapAlignment.center,
                 children: [
                   ActionChip(
+                    avatar: const Icon(Icons.play_circle_outline, size: 18),
                     label: const Text('YouTube'),
-                    onPressed: () => _client.launchAppUri('https://www.youtube.com'),
+                    onPressed: () => _client.launchAppUri('vnd.youtube://'),
                   ),
                   ActionChip(
+                    avatar: const Icon(Icons.movie_outlined, size: 18),
                     label: const Text('Netflix'),
-                    onPressed: () => _client.launchAppUri('https://www.netflix.com'),
-                  ),
-                  ActionChip(
-                    label: const Text('Prime Video'),
-                    onPressed: () => _client.launchAppUri('https://app.primevideo.com'),
-                  ),
-                  ActionChip(
-                    label: const Text('Spotify'),
-                    onPressed: () => _client.launchAppUri('spotify:'),
+                    onPressed: () => _client.launchAppUri('nflx://www.netflix.com/'),
                   ),
                 ],
               ),
