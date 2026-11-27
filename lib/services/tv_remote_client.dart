@@ -136,7 +136,7 @@ class TvRemoteClient {
       },
       timeout: const Duration(seconds: 5),
     );
-    _serverCert = _pairingSocket!.peerCertificate;
+    _serverCert = _pairingSocket!.peerCertificate ?? _serverCert;
 
     _pairingSub = _pairingSocket!.listen(
       _handlePairingBytes,
@@ -298,19 +298,32 @@ class TvRemoteClient {
 
   RSAPublicKey _extractRsaFromPem(String pem) {
     final data = X509Utils.x509CertificateFromPem(pem);
-    final b64 = data.publicKeyData?.bytes;
-    if (b64 != null) {
-      return CryptoUtils.rsaPublicKeyFromDERBytes(Uint8List.fromList(base64Decode(b64)));
+    final raw = data.publicKeyData?.bytes;
+    if (raw != null && raw.isNotEmpty) {
+      final cleaned = raw.replaceAll(RegExp(r'\s+'), '');
+      final isHex =
+          RegExp(r'^[0-9a-fA-F]+$').hasMatch(cleaned) && cleaned.length.isEven;
+      final keyBytes = Uint8List.fromList(
+        isHex ? _hexToBytes(cleaned) : base64Decode(cleaned),
+      );
+      try {
+        return CryptoUtils.rsaPublicKeyFromDERBytes(keyBytes);
+      } catch (_) {
+        return CryptoUtils.rsaPublicKeyFromDERBytesPkcs1(keyBytes);
+      }
     }
-    throw StateError('Unable to extract client RSA public key');
+    throw StateError('Unable to extract RSA public key');
   }
 
   RSAPublicKey _extractRsaFromDer(Uint8List der) {
-    final pem = X509Utils.encodeASN1ObjectToPem(
-      ASN1Parser(der).nextObject(),
-      X509Utils.BEGIN_CERT,
-      X509Utils.END_CERT,
-    );
+    final b64 = base64Encode(der);
+    final lines = <String>[];
+    for (var i = 0; i < b64.length; i += 64) {
+      final end = (i + 64 < b64.length) ? i + 64 : b64.length;
+      lines.add(b64.substring(i, end));
+    }
+    final pem =
+        '${X509Utils.BEGIN_CERT}\n${lines.join('\n')}\n${X509Utils.END_CERT}';
     return _extractRsaFromPem(pem);
   }
 
