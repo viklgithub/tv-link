@@ -117,33 +117,25 @@ class TvRemoteClient {
       onDone: _onRemoteSocketDone,
     );
 
-    // ── RemoteConfigure (field 1) ──────────────────────────────────────────
-    // RemoteDeviceInfo fields: model(1), vendor(2), unknown1(3)=1, unknown2(4)="1.0.0"
+    // ── RemoteConfigure — exact same format that was working before ─────────
     final model = utf8.encode('TVLink');
     final vendor = utf8.encode('Flutter');
-    final pkgName = utf8.encode('com.tvlink.remote');
-    final appVer = utf8.encode('1.0.1');
     final deviceInfo = <int>[
       0x0A, ..._encodeVarint(model.length), ...model,
       0x12, ..._encodeVarint(vendor.length), ...vendor,
-      0x18, 0x01, // unknown1 = 1
-      0x22, ..._encodeVarint(appVer.length), ...appVer,
-      0x2A, ..._encodeVarint(pkgName.length), ...pkgName,
-      0x32, ..._encodeVarint(appVer.length), ...appVer,
+      0x18, 0x01,
+      0x22, 0x05, 0x31, 0x2E, 0x30, 0x2E, 0x30,
     ];
     final configMsg = <int>[
       0x08, 0xEE, 0x04, // code1 = 622
       0x12, ..._encodeVarint(deviceInfo.length), ...deviceInfo,
     ];
-    // RemoteMessage field 1 (remote_configure) = tag 0x0A
-    _sendRemote([0x0A, ..._encodeVarint(configMsg.length), ...configMsg]);
+    // RemoteMessage field 1 tag = 0x0A, wrapped in varint-length frame
+    final outer = <int>[0x0A, ..._encodeVarint(configMsg.length), ...configMsg];
+    _remoteSocket!.add(_wrapVarintFrame(outer));
+    await _remoteSocket!.flush();
 
-    // ── RemoteSetActive (field 2) active=1 ────────────────────────────────
-    // tag = (2 << 3) | 2 = 0x12
-    final setActive = <int>[0x08, 0x01]; // active = 1
-    _sendRemote([0x12, ..._encodeVarint(setActive.length), ...setActive]);
-
-    // Start keepalive pings every 10s (TV drops idle connections after ~20s)
+    // Start keepalive pings every 10s
     _startPingTimer();
   }
 
@@ -159,14 +151,15 @@ class TvRemoteClient {
   void _startPingTimer() {
     _cancelPingTimer();
     _pingTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (_remoteSocket != null) {
-        // RemotePingResponse (field 9) val1=1 → we echo a ping to keep alive
-        // tag = (9 << 3) | 2 = 0x4A
+      final sock = _remoteSocket;
+      if (sock != null) {
+        // Send RemotePingResponse (field 9, tag 0x4A) to keep the TV alive
         final pingBody = <int>[0x08, 0x01];
         try {
-          _sendRemote([0x4A, ..._encodeVarint(pingBody.length), ...pingBody]);
+          sock.add(_wrapVarintFrame(
+              [0x4A, ..._encodeVarint(pingBody.length), ...pingBody]));
         } catch (_) {
-          _onRemoteSocketDone();
+          // socket already dead – the stream onDone will fire and clean up
         }
       }
     });
@@ -291,24 +284,27 @@ class TvRemoteClient {
 
   Future<void> sendKey(int keyCode, {int direction = 3}) async {
     if (_remoteSocket == null) return;
-    // RemoteKeyInject (field 10) tag = (10 << 3) | 2 = 0x52
     final inner = <int>[
       0x08, ..._encodeVarint(keyCode),
       0x10, ..._encodeVarint(direction),
     ];
-    _sendRemote([0x52, ..._encodeVarint(inner.length), ...inner]);
+    final outer = <int>[0x52, ..._encodeVarint(inner.length), ...inner];
+    _remoteSocket!.add(_wrapVarintFrame(outer));
+    await _remoteSocket!.flush();
   }
 
   /// Launches a TV app via its deep-link URI.
-  /// Uses RemoteAppLinkLaunchRequest which is field 90 of RemoteMessage.
-  /// tag = (90 << 3) | 2 = 722 = varint [0xD2, 0x05]
+  /// RemoteAppLinkLaunchRequest is field 90 of RemoteMessage.
+  /// tag = (90 << 3) | 2 = 722 → varint [0xD2, 0x05]
   Future<void> launchAppUri(String uri) async {
     if (_remoteSocket == null) return;
     final uriBytes = utf8.encode(uri);
-    // RemoteAppLinkLaunchRequest: app_link (field 1) = tag 0x0A
+    // app_link field 1 → tag 0x0A
     final inner = <int>[0x0A, ..._encodeVarint(uriBytes.length), ...uriBytes];
     // field 90, wire type 2 → varint tag 722 = 0xD2 0x05
-    _sendRemote([0xD2, 0x05, ..._encodeVarint(inner.length), ...inner]);
+    final outer = <int>[0xD2, 0x05, ..._encodeVarint(inner.length), ...inner];
+    _remoteSocket!.add(_wrapVarintFrame(outer));
+    await _remoteSocket!.flush();
   }
 
   // ---------------------------------------------------------------------------
@@ -338,7 +334,9 @@ class TvRemoteClient {
       _remoteSocket?.add(_wrapVarintFrame(body));
       _remoteSocket?.flush();
     } catch (_) {
-      _onRemoteSocketDone();
+      // Swallow — the stream onError/onDone handlers will fire and clean up.
+      // Never call _onRemoteSocketDone() here: it nulls _remoteSocket and would
+      // break isConnected checks racing with the socket close event.
     }
   }
 

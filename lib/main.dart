@@ -160,18 +160,12 @@ class _RemoteHomePageState extends State<RemoteHomePage>
   Future<void> _sendKey(int keyCode) async {
     HapticFeedback.lightImpact();
     if (!_client.isConnected) {
-      // Try a quick reconnect before giving up
-      if (_activeTv != null) {
-        await _reconnect();
-        if (!_client.isConnected) return;
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Connect to a TV on your Wi-Fi first')),
-          );
-        }
-        return;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Connect to a TV on your Wi-Fi first')),
+        );
       }
+      return;
     }
     await _client.sendKey(keyCode);
   }
